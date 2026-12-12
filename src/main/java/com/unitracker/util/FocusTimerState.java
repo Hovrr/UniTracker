@@ -256,6 +256,190 @@ public final class FocusTimerState {
     }
 
     // ----------------------------------------------------------------
+    //  v3.0: stopwatch mode
+    // ----------------------------------------------------------------
+
+    /** How a session measures time. */
+    public enum TimerMode {
+        /** Counts down to an absolute deadline. */
+        COUNTDOWN,
+        /** Counts up from banked elapsed time plus a live segment. */
+        STOPWATCH;
+
+        public static TimerMode parse(String raw) {
+            if (raw == null) {
+                return COUNTDOWN;
+            }
+            try {
+                return valueOf(raw.trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException unknown) {
+                return COUNTDOWN;
+            }
+        }
+    }
+
+    /** Why a session is not running. */
+    public enum PauseReason {
+        /** Not paused. */
+        NONE,
+        /** The user pressed pause. Sticky: auto-resume never clears it. */
+        MANUAL,
+        /** Auto-paused because there was no keyboard or mouse input. */
+        IDLE,
+        /** Auto-paused because the foreground app is not on the focus list. */
+        FOCUS,
+        /** Auto-paused across a sleep or suspend gap. */
+        SUSPENDED,
+        /** Recovered after an unexpected exit. */
+        CRASH;
+
+        /** True for pauses the auto-pause engine owns and may clear. */
+        public boolean isAuto() {
+            return this == IDLE || this == FOCUS || this == SUSPENDED || this == CRASH;
+        }
+
+        public static PauseReason parse(String raw) {
+            if (raw == null) {
+                return NONE;
+            }
+            try {
+                return valueOf(raw.trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException unknown) {
+                return NONE;
+            }
+        }
+    }
+
+    /** What a Stop and Log action does with the elapsed time. */
+    public enum StopwatchLogMode {
+        /** Award points from the elapsed minutes and log immediately. */
+        AUTO,
+        /** Fill the log form so the user can adjust points before logging. */
+        CONFIRM,
+        /** Write a zero-point log so time-only tracking still reaches Time Split. */
+        TIME_ONLY;
+
+        public static StopwatchLogMode parse(String raw) {
+            if (raw == null) {
+                return AUTO;
+            }
+            try {
+                return valueOf(raw.trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException unknown) {
+                return AUTO;
+            }
+        }
+    }
+
+    /**
+     * How far past the last heartbeat a crashed stopwatch may still be
+     * trusted. The heartbeat is written every 15 seconds, so recovery loses
+     * at most one interval instead of billing the whole downtime.
+     */
+    public static final long HEARTBEAT_GRACE_SECONDS = 15L;
+
+    /**
+     * Elapsed stopwatch seconds at {@code now}: the banked total plus the
+     * live segment. A null or future segment start yields just the bank, so a
+     * clock adjustment can never produce a negative elapsed time.
+     */
+    public static long elapsedSeconds(long accumulatedSeconds, Instant runningSince, Instant now) {
+        long banked = Math.max(0L, accumulatedSeconds);
+        if (runningSince == null || now == null || !now.isAfter(runningSince)) {
+            return banked;
+        }
+        return banked + Duration.between(runningSince, now).getSeconds();
+    }
+
+    /** The total to persist when pausing: the segment is banked, never lost. */
+    public static long bankedElapsed(long accumulatedSeconds, Instant runningSince, Instant pausedAt) {
+        return elapsedSeconds(accumulatedSeconds, runningSince, pausedAt);
+    }
+
+    /**
+     * Crash recovery for a stopwatch.
+     *
+     * <p>Unlike a countdown deadline, a stopwatch segment must NOT be trusted
+     * across an arbitrary shutdown: the app was not running, so that time was
+     * not focus time. Recovery therefore stops at the last heartbeat plus a
+     * small grace, and the caller restores the row as paused.
+     */
+    public static long recoveredElapsedSeconds(long accumulatedSeconds, Instant runningSince,
+                                               Instant lastHeartbeat, Instant now,
+                                               long heartbeatGraceSeconds) {
+        long banked = Math.max(0L, accumulatedSeconds);
+        if (runningSince == null || now == null) {
+            return banked;
+        }
+        Instant ceiling;
+        if (lastHeartbeat == null) {
+            // No heartbeat was ever confirmed, so no part of the live segment
+            // can be trusted. Losing a few seconds is better than billing an
+            // arbitrary shutdown as focus time.
+            ceiling = runningSince;
+        } else {
+            ceiling = lastHeartbeat.plusSeconds(Math.max(0L, heartbeatGraceSeconds));
+            if (ceiling.isAfter(now)) {
+                ceiling = now;
+            }
+        }
+        if (!ceiling.isAfter(runningSince)) {
+            return banked;
+        }
+        return banked + Duration.between(runningSince, ceiling).getSeconds();
+    }
+
+    /** Idle seconds beyond the configured threshold, never negative. */
+    public static long trimIdleSeconds(long idleSeconds, long thresholdSeconds) {
+        return Math.max(0L, Math.max(0L, idleSeconds) - Math.max(0L, thresholdSeconds));
+    }
+
+    /**
+     * The instant a pause should be accounted at when idle time is trimmed:
+     * the timer counts up to the threshold, not up to the moment detection
+     * finally fired.
+     */
+    public static Instant trimmedPauseInstant(Instant now, long idleSeconds, long thresholdSeconds) {
+        if (now == null) {
+            return null;
+        }
+        return now.minusSeconds(trimIdleSeconds(idleSeconds, thresholdSeconds));
+    }
+
+    /** What a startup restore should do with a stopwatch row. */
+    public record StopwatchRestore(long elapsedSeconds, PauseReason pauseReason) {
+    }
+
+    /**
+     * Restores a persisted stopwatch row.
+     *
+     * <p>A paused row comes back with its banked total and stored reason. A
+     * row that was RUNNING when the process died comes back paused with
+     * {@link PauseReason#CRASH}, because the time between the last heartbeat
+     * and the next launch was not actually tracked.
+     */
+    public static StopwatchRestore restoreStopwatchFrom(
+            DatabaseHelper.TimerSessionState stored, Instant now) {
+        if (stored == null || TimerMode.parse(stored.mode()) != TimerMode.STOPWATCH) {
+            return new StopwatchRestore(0L, PauseReason.NONE);
+        }
+        if (stored.paused()) {
+            PauseReason reason = PauseReason.parse(stored.pauseReason());
+            return new StopwatchRestore(Math.max(0L, stored.accumulatedSeconds()),
+                    reason == PauseReason.NONE ? PauseReason.MANUAL : reason);
+        }
+        long elapsed = recoveredElapsedSeconds(stored.accumulatedSeconds(),
+                instantOrNull(stored.runningSinceEpochMillis()),
+                instantOrNull(stored.lastHeartbeatEpochMillis()),
+                now, HEARTBEAT_GRACE_SECONDS);
+        return new StopwatchRestore(elapsed, PauseReason.CRASH);
+    }
+
+    private static Instant instantOrNull(long epochMillis) {
+        return epochMillis <= 0L ? null : Instant.ofEpochMilli(epochMillis);
+    }
+
+    // ----------------------------------------------------------------
     //  Display formatting
     // ----------------------------------------------------------------
 
@@ -370,6 +554,12 @@ public final class FocusTimerState {
     public static RestoreAction restoreFrom(
             DatabaseHelper.TimerSessionState stored, Instant now) {
         if (stored == null) {
+            return new RestoreAction(RestoreAction.Kind.NONE, null, 0L);
+        }
+        if (TimerMode.parse(stored.mode()) == TimerMode.STOPWATCH) {
+            // A stopwatch has no countdown deadline. Its own restore path is
+            // restoreStopwatchFrom; returning NONE here keeps the countdown
+            // completion logic from treating ends_at_utc = 0 as expired.
             return new RestoreAction(RestoreAction.Kind.NONE, null, 0L);
         }
         return restore(toInstant(stored.endsAtEpochMillis()),

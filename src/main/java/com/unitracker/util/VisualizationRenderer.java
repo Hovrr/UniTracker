@@ -40,6 +40,12 @@ public final class VisualizationRenderer {
      *  bar/node view without having to click through each skill's status. */
     private static final Color STALLED_COLOR = Color.web("#7A5C68");
 
+    /** A translucent dark plate behind canvas text. Node labels sit on top of
+     *  connection lines and bars, and that dark-on-dark collision is what made
+     *  the thin labels hard to read. Drawn in the same pass as the text, so it
+     *  never changes layout. */
+    private static final Color LABEL_BACKDROP = Color.web("#0B1A2B", 0.72);
+
     private VisualizationRenderer() {
         // Static utility class - no instances.
     }
@@ -150,6 +156,13 @@ public final class VisualizationRenderer {
         gc.setTextAlign(TextAlignment.CENTER);
         double y = topY;
         for (String line : lines) {
+            // Backdrop first, then the text: a label crossing a branch line
+            // stays readable without moving the label or the line.
+            double lineWidth = measureTextWidth(line, font);
+            gc.setFill(LABEL_BACKDROP);
+            gc.fillRoundRect(centerX - lineWidth / 2 - 4, y - font.getSize() + 2,
+                    lineWidth + 8, font.getSize() + 3, 5, 5);
+            gc.setFill(color);
             gc.fillText(line, centerX, y);
             y += lineHeight;
         }
@@ -266,7 +279,7 @@ public final class VisualizationRenderer {
             drawRotatedLabel(gc, node.getName(), x, y + nodeRadius + 14, labelColor);
         } else {
             drawWrappedCenteredLabel(gc, node.getName(), x, y + nodeRadius + 16,
-                    Math.max(sliceWidth - 8, 40), 2, 12, Font.font("Poppins", 10), labelColor);
+                    Math.max(sliceWidth - 8, 40), 2, 13, Font.font("Poppins", 11), labelColor);
         }
 
         List<Skill> children = node.getChildren();
@@ -293,6 +306,10 @@ public final class VisualizationRenderer {
         gc.save();
         gc.translate(anchorX, anchorY);
         gc.rotate(-40);
+        Font font = gc.getFont();
+        double textWidth = measureTextWidth(text, font);
+        gc.setFill(LABEL_BACKDROP);
+        gc.fillRoundRect(-4, -font.getSize() + 2, textWidth + 8, font.getSize() + 3, 5, 5);
         gc.setFill(color);
         gc.fillText(text, 0, 0);
         gc.restore();

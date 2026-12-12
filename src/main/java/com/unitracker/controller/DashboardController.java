@@ -11,8 +11,11 @@ import com.unitracker.model.CalendarNote;
 import com.unitracker.model.ProgressLog;
 import com.unitracker.model.ProgressPreset;
 import com.unitracker.model.Skill;
+import com.unitracker.util.ActivityMonitor;
+import com.unitracker.util.ActivitySnapshot;
 import com.unitracker.util.Anim;
 import com.unitracker.util.AppSettings;
+import com.unitracker.util.AutoPauseEngine;
 import com.unitracker.util.FocusTimerState;
 import com.unitracker.util.MarkdownUtil;
 import com.unitracker.util.PdfExportUtil;
@@ -20,6 +23,7 @@ import com.unitracker.util.SoundPlayer;
 import com.unitracker.util.UtrackFileUtil;
 import com.unitracker.util.UiScale;
 import com.unitracker.util.VisualizationRenderer;
+import com.unitracker.util.WindowsActivityMonitor;
 
 import javafx.application.Platform;
 import javafx.beans.binding.Bindings;
@@ -96,6 +100,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
@@ -141,15 +148,19 @@ public class DashboardController {
     @FXML private TitledPane timerPane;
     @FXML private TitledPane notesPane;
     @FXML private Label compactNotesHint;
+    @FXML private ScrollPane sidebarScroll;
 
     // ----- Pomodoro -----
     @FXML private Label pomodoroTimeLabel;
     @FXML private Button pomodoroStartButton;
     @FXML private Button pomodoroResetButton;
+    @FXML private Button stopwatchLogButton;
     @FXML private ProgressBar pomodoroProgressBar;
     /** Duration preset picker. Holds display labels ("45 min", "2 hr"); the
      *  selected INDEX maps back into FocusTimerState.AVAILABLE_MINUTES. */
     @FXML private ComboBox<String> timerDurationCombo;
+    @FXML private ToggleButton focusModeToggle;
+    @FXML private ToggleButton stopwatchModeToggle;
     @FXML private Button timerSettingsButton;
     @FXML private Button tipsButton;
     @FXML private ToggleButton muteToggle;
@@ -157,6 +168,7 @@ public class DashboardController {
     // ----- Level / badge (zero-budget maximizer #1) -----
     @FXML private Label levelBadgeLabel;
     @FXML private Label levelProgressLabel;
+    @FXML private Label timerStatusLabel;
 
     // ----- Skill tracker header -----
     @FXML private ComboBox<Skill> skillComboBox;
@@ -198,7 +210,7 @@ public class DashboardController {
     @FXML private ComboBox<String> depthLevelComboBox;
 
     // ----- Zoom / spacing controls -----
-    @FXML private HBox zoomControlsRow;
+    @FXML private FlowPane zoomControlsRow;
     @FXML private Label zoomLevelLabel;
     @FXML private Slider hSpacingSlider;
     @FXML private Slider vSpacingSlider;
@@ -411,6 +423,31 @@ public class DashboardController {
      */
     private int pomodoroTargetSkillId = -1;
 
+    // ---- v3.0 stopwatch state ----
+    /** Which mode the timer panel is in. Persisted in app_settings. */
+    private FocusTimerState.TimerMode timerMode = FocusTimerState.TimerMode.COUNTDOWN;
+    /** Fully banked stopwatch seconds, excluding the live segment. */
+    private long stopwatchAccumulatedSeconds;
+    /** Start of the live segment, or null while paused. */
+    private Instant stopwatchRunningSince;
+    /** Why the stopwatch is paused; NONE while running or idle. */
+    private FocusTimerState.PauseReason stopwatchPauseReason = FocusTimerState.PauseReason.NONE;
+    /** Last heartbeat written for a running stopwatch, epoch millis. */
+    private long stopwatchLastHeartbeatMillis;
+    /** Last elapsed second rendered, so the tick writes the UI once per second. */
+    private long stopwatchLastRenderedSecond = -1L;
+
+    // ---- v3.0 auto-pause ----
+    /** Background poller for idle time and the foreground window. */
+    private ScheduledExecutorService activityScheduler;
+    private ActivityMonitor activityMonitor;
+    /** Latest sample, written by the poller thread and read on the FX thread. */
+    private volatile ActivitySnapshot lastActivity = ActivitySnapshot.unknown();
+    /** Consecutive clear samples required before auto-resume. */
+    private int autoResumeStreak;
+    /** After a deliberate resume, auto-pause stays quiet until this instant. */
+    private long autoPauseOverrideUntilMillis;
+
     /** Level reached at the last refresh, so refreshLevelBadge() can tell a
      *  genuine level-UP from a routine repaint and only then play the fanfare. */
     private int lastKnownLevel = -1;
@@ -507,6 +544,7 @@ public class DashboardController {
         // Running this earlier would silently log nothing, which is the exact
         // failure mode the derived-points model was introduced to eliminate.
         restoreTimerOnStartup();
+        startActivityMonitor();
 
         if (statusBarLabel.getText().startsWith("Connected")) {
             statusBarLabel.setText("Connected to local SQLite database.");
@@ -526,6 +564,18 @@ public class DashboardController {
     public void shutdownWindows() {
         if (pomodoroTimer != null) {
             pomodoroTimer.stop();
+        }
+        if (activityScheduler != null) {
+            activityScheduler.shutdownNow();
+            activityScheduler = null;
+        }
+        if (activityMonitor != null) {
+            try {
+                activityMonitor.close();
+            } catch (RuntimeException ignored) {
+                // Already released; shutdown must stay deterministic.
+            }
+            activityMonitor = null;
         }
         if (floatingTimer != null) {
             try {
@@ -706,6 +756,18 @@ public class DashboardController {
 
             @Override
             public void handle(long now) {
+                if (timerMode == FocusTimerState.TimerMode.STOPWATCH) {
+                    long elapsed = FocusTimerState.elapsedSeconds(
+                            stopwatchAccumulatedSeconds, stopwatchRunningSince, Instant.now());
+                    if (elapsed == stopwatchLastRenderedSecond) {
+                        return;
+                    }
+                    stopwatchLastRenderedSecond = elapsed;
+                    updateStopwatchDisplay(elapsed);
+                    pushTickToFloatingTimer(elapsed);
+                    maybeHeartbeatStopwatch();
+                    return;
+                }
                 // The deadline is authoritative, so the tick does not accumulate
                 // elapsed time - it asks the clock. That is what makes the
                 // display immune to the dropped frames, the throttled window,
@@ -730,13 +792,20 @@ public class DashboardController {
         };
 
         pomodoroTotalSeconds = timerMinutes() * 60;
-        reloadTimerDuration();
+        timerMode = AppSettings.timerMode();
+        updateTimerModeControls();
+        if (timerMode == FocusTimerState.TimerMode.STOPWATCH) {
+            updateStopwatchDisplay(0L);
+        } else {
+            reloadTimerDuration();
+        }
     }
 
     /** True while a session is running or paused, i.e. something the user
      *  would lose by being interrupted. */
     private boolean isTimerSessionLive() {
-        return pomodoroSessionId > 0 || pomodoroRunning || pomodoroFrozenRemaining > 0;
+        return pomodoroSessionId > 0 || pomodoroRunning || pomodoroFrozenRemaining > 0
+                || stopwatchAccumulatedSeconds > 0;
     }
 
     /** Resets the display to the configured duration with no live session. */
@@ -772,6 +841,22 @@ public class DashboardController {
     private void handlePomodoroToggle() {
         if (pomodoroTimer == null) return;
         SoundPlayer.play(SoundPlayer.Sfx.CLICK);
+
+        if (timerMode == FocusTimerState.TimerMode.STOPWATCH) {
+            if (stopwatchRunningSince != null) {
+                pauseStopwatch();
+            } else if (stopwatchAccumulatedSeconds > 0) {
+                if (stopwatchPauseReason.isAuto()) {
+                    // A deliberate resume overrides auto-pause for a minute, so
+                    // the next poll cannot immediately pause again.
+                    autoPauseOverrideUntilMillis = System.currentTimeMillis() + 60_000L;
+                }
+                resumeStopwatch();
+            } else {
+                startStopwatch();
+            }
+            return;
+        }
 
         if (pomodoroRunning) {
             pauseTimer();
@@ -889,9 +974,383 @@ public class DashboardController {
         statusBarLabel.setText("Focus timer resumed.");
     }
 
+    // -----------------------------------------------------------------
+    //  Stopwatch (v3.0)
+    // -----------------------------------------------------------------
+
+    /** Shows the controls that belong to the active timer mode. */
+    private void updateTimerModeControls() {
+        boolean stopwatch = timerMode == FocusTimerState.TimerMode.STOPWATCH;
+        if (focusModeToggle != null) {
+            focusModeToggle.setSelected(!stopwatch);
+        }
+        if (stopwatchModeToggle != null) {
+            stopwatchModeToggle.setSelected(stopwatch);
+        }
+        if (timerDurationCombo != null) {
+            timerDurationCombo.setVisible(!stopwatch);
+            timerDurationCombo.setManaged(!stopwatch);
+        }
+        if (stopwatchLogButton != null) {
+            stopwatchLogButton.setVisible(stopwatch);
+            stopwatchLogButton.setManaged(stopwatch);
+        }
+        updateTimerStatus();
+    }
+
+    /** Switches modes, refusing while a session is live so no time is lost. */
+    private void switchTimerMode(FocusTimerState.TimerMode mode) {
+        if (mode == null || mode == timerMode) {
+            updateTimerModeControls();
+            return;
+        }
+        if (isTimerSessionLive()) {
+            statusBarLabel.setText("Finish or reset the current session before switching timer modes.");
+            updateTimerModeControls();
+            return;
+        }
+        timerMode = mode;
+        AppSettings.set(AppSettings.KEY_TIMER_MODE, mode.name());
+        updateTimerModeControls();
+        if (mode == FocusTimerState.TimerMode.STOPWATCH) {
+            updateStopwatchDisplay(0L);
+            pushTickToFloatingTimer(0L);
+        } else {
+            reloadTimerDuration();
+        }
+    }
+
+    @FXML
+    private void handleTimerModeFocus() {
+        switchTimerMode(FocusTimerState.TimerMode.COUNTDOWN);
+    }
+
+    @FXML
+    private void handleTimerModeStopwatch() {
+        switchTimerMode(FocusTimerState.TimerMode.STOPWATCH);
+    }
+
+    private void startStopwatch() {
+        Skill target = selectedSkill;
+        int targetId = target == null ? -1 : target.getId();
+        pomodoroTargetSkillId = targetId;
+        String label = target == null ? null : target.getName();
+        pomodoroSessionId = db.startStopwatchSession(targetId, label);
+        if (pomodoroSessionId < 0) {
+            statusBarLabel.setText("Could not start the stopwatch - no session was recorded.");
+            return;
+        }
+        stopwatchAccumulatedSeconds = 0L;
+        stopwatchRunningSince = Instant.now();
+        stopwatchLastHeartbeatMillis = System.currentTimeMillis();
+        stopwatchPauseReason = FocusTimerState.PauseReason.NONE;
+        stopwatchLastRenderedSecond = -1L;
+        pomodoroStartButton.setText("Pause");
+        pomodoroTimer.start();
+        updateStopwatchDisplay(0L);
+        pushTickToFloatingTimer(0L);
+        syncFloatingTimerEmphasis();
+        statusBarLabel.setText(target == null
+                ? "Stopwatch started, but no skill is selected."
+                : "Stopwatch started on " + target.getName() + ".");
+    }
+
+    private void pauseStopwatch() {
+        Instant now = Instant.now();
+        long elapsed = FocusTimerState.bankedElapsed(
+                stopwatchAccumulatedSeconds, stopwatchRunningSince, now);
+        stopwatchAccumulatedSeconds = elapsed;
+        stopwatchRunningSince = null;
+        stopwatchPauseReason = FocusTimerState.PauseReason.MANUAL;
+        autoPauseOverrideUntilMillis = 0L;
+        pomodoroTimer.stop();
+        pomodoroStartButton.setText("Resume");
+        if (pomodoroSessionId > 0) {
+            db.bankStopwatchSegment(pomodoroSessionId, elapsed,
+                    System.currentTimeMillis(), stopwatchPauseReason.name());
+        }
+        updateStopwatchDisplay(elapsed);
+        pushTickToFloatingTimer(elapsed);
+        syncFloatingTimerEmphasis();
+        statusBarLabel.setText("Stopwatch paused at " + FocusTimerState.formatClock(elapsed) + ".");
+    }
+
+    private void resumeStopwatch() {
+        long now = System.currentTimeMillis();
+        stopwatchRunningSince = Instant.ofEpochMilli(now);
+        stopwatchLastHeartbeatMillis = now;
+        stopwatchPauseReason = FocusTimerState.PauseReason.NONE;
+        autoResumeStreak = 0;
+        if (pomodoroSessionId > 0) {
+            db.resumeStopwatchSession(pomodoroSessionId, now);
+        }
+        pomodoroStartButton.setText("Pause");
+        pomodoroTimer.start();
+        updateStopwatchDisplay(stopwatchAccumulatedSeconds);
+        pushTickToFloatingTimer(stopwatchAccumulatedSeconds);
+        syncFloatingTimerEmphasis();
+        statusBarLabel.setText("Stopwatch resumed.");
+    }
+
+    private void resetStopwatch() {
+        pomodoroTimer.stop();
+        if (pomodoroSessionId > 0) {
+            db.abandonTimerSession(pomodoroSessionId);
+        }
+        clearStopwatchState();
+        statusBarLabel.setText("Stopwatch reset.");
+    }
+
+    /** Clears the live stopwatch description and repaints both views. */
+    private void clearStopwatchState() {
+        pomodoroSessionId = -1L;
+        pomodoroTargetSkillId = -1;
+        stopwatchAccumulatedSeconds = 0L;
+        stopwatchRunningSince = null;
+        stopwatchPauseReason = FocusTimerState.PauseReason.NONE;
+        stopwatchLastHeartbeatMillis = 0L;
+        autoResumeStreak = 0;
+        autoPauseOverrideUntilMillis = 0L;
+        stopwatchLastRenderedSecond = -1L;
+        if (pomodoroStartButton != null) {
+            pomodoroStartButton.setText("Start");
+        }
+        updateStopwatchDisplay(0L);
+        pushTickToFloatingTimer(0L);
+        syncFloatingTimerEmphasis();
+    }
+
+    private void updateStopwatchDisplay(long elapsedSeconds) {
+        if (pomodoroTimeLabel == null) return;
+        pomodoroTimeLabel.setText(FocusTimerState.formatClock(elapsedSeconds));
+        // A count-up has no natural target, so the bar shows progress through
+        // the current hour instead of pretending there is a deadline.
+        pomodoroProgressBar.setProgress((elapsedSeconds % 3600) / 3600.0);
+        if (stopwatchLogButton != null) {
+            stopwatchLogButton.setDisable(elapsedSeconds <= 0);
+        }
+    }
+
+    private void maybeHeartbeatStopwatch() {
+        if (stopwatchRunningSince == null || pomodoroSessionId <= 0) return;
+        long now = System.currentTimeMillis();
+        if (now - stopwatchLastHeartbeatMillis
+                < FocusTimerState.HEARTBEAT_GRACE_SECONDS * 1000L) {
+            return;
+        }
+        stopwatchLastHeartbeatMillis = now;
+        db.heartbeatStopwatchSession(pomodoroSessionId, now);
+    }
+
+    private void updateTimerStatus() {
+        if (timerStatusLabel == null) return;
+        FocusTimerState.Phase phase = timerPhase();
+        boolean stopwatch = timerMode == FocusTimerState.TimerMode.STOPWATCH;
+        String text;
+        if (phase == FocusTimerState.Phase.RUNNING) {
+            text = stopwatch ? "Stopwatch running" : "Focus running";
+        } else if (phase == FocusTimerState.Phase.PAUSED) {
+            String reason = stopwatch ? pauseReasonLabel() : "";
+            if (reason.isEmpty()) {
+                text = "Paused";
+            } else {
+                text = (stopwatch && stopwatchPauseReason.isAuto()
+                        ? "Auto-paused - " : "Paused - ") + reason;
+            }
+        } else {
+            text = stopwatch ? "Stopwatch ready" : "Focus ready";
+        }
+        timerStatusLabel.setText(text);
+        timerStatusLabel.getStyleClass().remove("timer-status-auto");
+        if (phase == FocusTimerState.Phase.PAUSED && stopwatch
+                && stopwatchPauseReason.isAuto()) {
+            timerStatusLabel.getStyleClass().add("timer-status-auto");
+        }
+    }
+
+    private String pauseReasonLabel() {
+        return switch (stopwatchPauseReason) {
+            case IDLE -> "idle";
+            case FOCUS -> "app unfocused";
+            case SUSPENDED -> "system suspended";
+            case CRASH -> "recovered after exit";
+            case MANUAL -> "manual";
+            case NONE -> "";
+        };
+    }
+
+    // -----------------------------------------------------------------
+    //  Auto-pause (v3.0)
+    // -----------------------------------------------------------------
+
+    /**
+     * Starts the Windows activity poller.
+     *
+     * <p>One daemon thread samples once a second and posts a single decision to
+     * the FX thread. Sampling is two cheap Win32 calls; the expensive part
+     * would be touching JavaFX from the poller, which is why only the immutable
+     * snapshot crosses threads.
+     */
+    private void startActivityMonitor() {
+        WindowsActivityMonitor probe = new WindowsActivityMonitor();
+        if (!probe.available()) {
+            probe.close();
+            return;
+        }
+        activityMonitor = probe;
+        activityScheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "unitracker-activity");
+            thread.setDaemon(true);
+            return thread;
+        });
+        activityScheduler.scheduleWithFixedDelay(() -> {
+            ActivitySnapshot snapshot = activityMonitor.sample();
+            lastActivity = snapshot;
+            Platform.runLater(this::evaluateAutoPause);
+        }, 1, 1, TimeUnit.SECONDS);
+    }
+
+    /** One FX-thread decision per activity sample. */
+    private void evaluateAutoPause() {
+        if (timerMode != FocusTimerState.TimerMode.STOPWATCH) {
+            return;
+        }
+        AutoPauseEngine.Rules rules = AppSettings.autoPauseRules();
+        ActivitySnapshot snapshot = lastActivity;
+        long now = System.currentTimeMillis();
+
+        if (stopwatchRunningSince != null) {
+            FocusTimerState.PauseReason reason = AutoPauseEngine.pauseReason(snapshot, rules);
+            if (reason != null && now >= autoPauseOverrideUntilMillis) {
+                autoResumeStreak = 0;
+                autoPauseStopwatch(reason, AutoPauseEngine.idleTrimSeconds(snapshot, rules));
+            }
+            return;
+        }
+
+        if (stopwatchAccumulatedSeconds <= 0 || !stopwatchPauseReason.isAuto()
+                || now < autoPauseOverrideUntilMillis) {
+            autoResumeStreak = 0;
+            return;
+        }
+        if (AutoPauseEngine.canAutoResume(stopwatchPauseReason, snapshot, rules)) {
+            // Two clear samples, so alt-tabbing through an app does not
+            // immediately resume and pause again.
+            autoResumeStreak++;
+            if (autoResumeStreak >= 2) {
+                autoResumeStreak = 0;
+                resumeStopwatch();
+                statusBarLabel.setText("Stopwatch resumed automatically.");
+            }
+        } else {
+            autoResumeStreak = 0;
+        }
+    }
+
+    /** Pauses the stopwatch for an automatic reason, optionally trimming idle time. */
+    private void autoPauseStopwatch(FocusTimerState.PauseReason reason, long trimSeconds) {
+        Instant now = Instant.now();
+        Instant effective = trimSeconds > 0 ? now.minusSeconds(trimSeconds) : now;
+        long elapsed = FocusTimerState.bankedElapsed(
+                stopwatchAccumulatedSeconds, stopwatchRunningSince, effective);
+        elapsed = Math.max(stopwatchAccumulatedSeconds, elapsed);
+        stopwatchAccumulatedSeconds = elapsed;
+        stopwatchRunningSince = null;
+        stopwatchPauseReason = reason;
+        pomodoroTimer.stop();
+        pomodoroStartButton.setText("Resume");
+        if (pomodoroSessionId > 0) {
+            db.bankStopwatchSegment(pomodoroSessionId, elapsed,
+                    System.currentTimeMillis(), reason.name());
+        }
+        updateStopwatchDisplay(elapsed);
+        pushTickToFloatingTimer(elapsed);
+        syncFloatingTimerEmphasis();
+        statusBarLabel.setText("Stopwatch auto-paused (" + pauseReasonLabel() + ").");
+    }
+
+    @FXML
+    private void handleStopwatchLog() {
+        if (timerMode != FocusTimerState.TimerMode.STOPWATCH) return;
+        if (stopwatchRunningSince != null) {
+            pauseStopwatch();
+        }
+        long elapsed = stopwatchAccumulatedSeconds;
+        if (elapsed < 1) {
+            statusBarLabel.setText("Nothing to log yet - start the stopwatch first.");
+            return;
+        }
+        Skill target = findSkillById(pomodoroTargetSkillId);
+        if (target == null) {
+            statusBarLabel.setText("Stopwatch stopped, but no skill is attached - nothing was logged.");
+            return;
+        }
+        FocusTimerState.StopwatchLogMode mode = AppSettings.stopwatchLogMode();
+        int minutes = Math.max(1, (int) Math.round(elapsed / 60.0));
+        double points = mode == FocusTimerState.StopwatchLogMode.TIME_ONLY
+                ? 0.0 : pointsForDuration(minutes);
+
+        if (mode == FocusTimerState.StopwatchLogMode.CONFIRM) {
+            if (pomodoroSessionId > 0) {
+                db.abandonTimerSession(pomodoroSessionId);
+            }
+            clearStopwatchState();
+            if (skillComboBox != null) {
+                skillComboBox.setValue(target);
+            }
+            if (minutesSpinner != null && minutesSpinner.getValueFactory() != null) {
+                minutesSpinner.getValueFactory().setValue(minutes);
+            }
+            if (pointsSpinner != null && pointsSpinner.getValueFactory() != null) {
+                pointsSpinner.getValueFactory().setValue(points);
+            }
+            statusBarLabel.setText("Stopwatch stopped at " + FocusTimerState.formatClock(elapsed)
+                    + " - adjust the points and press Log Session.");
+            return;
+        }
+
+        logStopwatchSession(target, minutes, points, elapsed);
+    }
+
+    /** Writes the stopwatch session to the ledger and offers Undo. */
+    private void logStopwatchSession(Skill target, int minutes, double points, long elapsed) {
+        long sessionId = pomodoroSessionId;
+        double pointsBefore = target.getCurrentPoints();
+        ProgressLog log = new ProgressLog(target.getId(), mockToday, minutes, points,
+                ProgressLog.SOURCE_TIMER, (int) sessionId);
+        log.setNote("Stopwatch session (" + FocusTimerState.formatClock(elapsed) + ")");
+
+        if (sessionId > 0) {
+            db.completeTimerSession(sessionId, points);
+        }
+        commandManager.execute(new LogProgressCommand(db, target, skills, log));
+        clearStopwatchState();
+
+        SoundPlayer.play(SoundPlayer.Sfx.LOG_SESSION);
+        celebrateIfJustCompleted(pointsBefore, target);
+        afterLogChanged();
+        buildCalendar();
+
+        String message = "+" + trimNumber(points) + " pts to " + target.getName();
+        statusBarLabel.setText("Stopwatch logged: " + minutes + " min, " + message + ".");
+        showToast(message, () -> {
+            if (commandManager.undo()) {
+                Platform.runLater(() -> {
+                    afterLogChanged();
+                    buildCalendar();
+                    statusBarLabel.setText("Stopwatch session undone.");
+                });
+            }
+        });
+    }
+
     @FXML
     private void handlePomodoroReset() {
         if (pomodoroTimer == null) return;
+        if (timerMode == FocusTimerState.TimerMode.STOPWATCH) {
+            resetStopwatch();
+            return;
+        }
         pomodoroTimer.stop();
         // The elapsed time is genuinely discarded, so the row is ABANDONED
         // rather than FINISHED - which is what stops the startup restore from
@@ -1032,6 +1491,37 @@ public class DashboardController {
         if (stored == null) return;
 
         Instant now = Instant.now();
+        if (FocusTimerState.TimerMode.parse(stored.mode()) == FocusTimerState.TimerMode.STOPWATCH) {
+            FocusTimerState.StopwatchRestore restored =
+                    FocusTimerState.restoreStopwatchFrom(stored, now);
+            timerMode = FocusTimerState.TimerMode.STOPWATCH;
+            AppSettings.set(AppSettings.KEY_TIMER_MODE, timerMode.name());
+            updateTimerModeControls();
+            pomodoroSessionId = stored.id();
+            pomodoroTargetSkillId = stored.skillId();
+            stopwatchAccumulatedSeconds = restored.elapsedSeconds();
+            stopwatchRunningSince = null;
+            stopwatchPauseReason = restored.pauseReason();
+            stopwatchLastHeartbeatMillis = stored.lastHeartbeatEpochMillis();
+            stopwatchLastRenderedSecond = -1L;
+            pomodoroRunning = false;
+            pomodoroEndsAt = null;
+            pomodoroFrozenRemaining = 0L;
+            if (pomodoroStartButton != null) {
+                pomodoroStartButton.setText("Resume");
+            }
+            // Persist the recovered state so a second crash cannot count the
+            // same segment twice.
+            db.bankStopwatchSegment(stored.id(), restored.elapsedSeconds(),
+                    stored.lastHeartbeatEpochMillis(), restored.pauseReason().name());
+            updateStopwatchDisplay(restored.elapsedSeconds());
+            pushTickToFloatingTimer(restored.elapsedSeconds());
+            syncFloatingTimerEmphasis();
+            statusBarLabel.setText("Stopwatch restored at "
+                    + FocusTimerState.formatClock(restored.elapsedSeconds())
+                    + " (" + pauseReasonLabel() + ").");
+            return;
+        }
         FocusTimerState.RestoreAction action = FocusTimerState.restoreFrom(stored, now);
 
         switch (action.kind()) {
@@ -1384,6 +1874,15 @@ public class DashboardController {
      * sidebar's toggle treats an idle state as start-from-scratch.
      */
     private FocusTimerState.Phase timerPhase() {
+        if (timerMode == FocusTimerState.TimerMode.STOPWATCH) {
+            if (stopwatchRunningSince != null) {
+                return FocusTimerState.Phase.RUNNING;
+            }
+            if (stopwatchAccumulatedSeconds > 0) {
+                return FocusTimerState.Phase.PAUSED;
+            }
+            return FocusTimerState.Phase.IDLE;
+        }
         if (pomodoroRunning) {
             return FocusTimerState.Phase.RUNNING;
         }
@@ -1395,6 +1894,14 @@ public class DashboardController {
 
     private void pushTickToFloatingTimer(long remainingSeconds) {
         if (floatingTimer == null || !floatingTimer.isShowing()) {
+            return;
+        }
+        if (timerMode == FocusTimerState.TimerMode.STOPWATCH) {
+            floatingTimer.controller().updateStopwatch(
+                    remainingSeconds,
+                    timerPhase(),
+                    floatingTimerSkillName(),
+                    floatingTimerStateText());
             return;
         }
         floatingTimer.controller().update(
@@ -1415,6 +1922,19 @@ public class DashboardController {
 
     /** The short status line under the widget's buttons. */
     private String floatingTimerStateText() {
+        if (timerMode == FocusTimerState.TimerMode.STOPWATCH) {
+            long elapsed = FocusTimerState.elapsedSeconds(
+                    stopwatchAccumulatedSeconds, stopwatchRunningSince, Instant.now());
+            if (stopwatchRunningSince != null) {
+                return "Stopwatch - running";
+            }
+            if (elapsed > 0) {
+                String reason = pauseReasonLabel();
+                return "Stopwatch paused at " + FocusTimerState.formatClock(elapsed)
+                        + (reason.isEmpty() ? "" : " (" + reason + ")");
+            }
+            return "Stopwatch ready";
+        }
         if (pomodoroRunning) {
             double points = pointsForDuration(Math.max(1, pomodoroTotalSeconds / 60));
             return "Running - worth " + trimNumber(points) + " pts";
@@ -1437,6 +1957,7 @@ public class DashboardController {
         if (floatingTimer != null && floatingTimer.isShowing()) {
             floatingTimer.controller().setPausedLook(timerPhase() == FocusTimerState.Phase.PAUSED);
         }
+        updateTimerStatus();
     }
 
     // -----------------------------------------------------------------
@@ -1484,7 +2005,16 @@ public class DashboardController {
         lastKnownLevel = -1;
         refreshLevelBadge();
         if (!isTimerSessionLive()) {
-            reloadTimerDuration();
+            FocusTimerState.TimerMode configured = AppSettings.timerMode();
+            if (configured != timerMode) {
+                timerMode = configured;
+                updateTimerModeControls();
+            }
+            if (timerMode == FocusTimerState.TimerMode.STOPWATCH) {
+                updateStopwatchDisplay(stopwatchAccumulatedSeconds);
+            } else {
+                reloadTimerDuration();
+            }
         }
     }
 
@@ -2411,9 +2941,21 @@ public class DashboardController {
                 // A collapsed pane must not keep claiming grow priority, or the
                 // remaining panes cannot expand into the space it just released.
                 VBox.setVgrow(pane, is && pane == notesPane ? Priority.ALWAYS : Priority.NEVER);
+                // The column's preferred height just changed, so whether it
+                // still fits the viewport has to be re-decided.
+                updateSidebarFitToHeight();
             });
             VBox.setVgrow(pane, pane.isExpanded() && pane == notesPane
                     ? Priority.ALWAYS : Priority.NEVER);
+        }
+
+        // Stretch the column only when the viewport has room to spare. See
+        // updateSidebarFitToHeight: on 1080p this stays false and the column
+        // scrolls exactly as it always has.
+        if (sidebarScroll != null) {
+            sidebarScroll.viewportBoundsProperty()
+                    .addListener((obs, oldBounds, newBounds) -> updateSidebarFitToHeight());
+            Platform.runLater(this::updateSidebarFitToHeight);
         }
 
         // Compact notes mode: driven off the ScrollPane's real viewport height
@@ -2422,6 +2964,34 @@ public class DashboardController {
         if (notesContainer != null && notesContainer.getParent() != null) {
             notesPane.heightProperty().addListener((obs, o, n) -> applyCompactNotes());
             Platform.runLater(this::applyCompactNotes);
+        }
+    }
+
+    /**
+     * Stretches the sidebar column into spare vertical room, and only there.
+     *
+     * <p>{@code fitToHeight} has to be dynamic rather than a fixed choice. On
+     * 1080p the three panes are taller than the viewport, and forcing the
+     * column to the viewport height would squeeze the cheapest pane instead of
+     * scrolling. On a 2K display the panes are shorter than the viewport, and
+     * leaving {@code fitToHeight} false leaves a dead band under Sticky Notes.
+     * Comparing the two heights lets one rule produce the right behaviour at
+     * both resolutions.
+     *
+     * <p>{@code notesPane} is the VBox grower (see
+     * {@link #setupCollapsibleSidebar()}), so once the column is stretched it
+     * is the notes list that absorbs the extra height.
+     */
+    private void updateSidebarFitToHeight() {
+        if (sidebarScroll == null || sidebarScroll.getContent() == null) return;
+        double viewport = sidebarScroll.getViewportBounds().getHeight();
+        double content = sidebarScroll.getContent()
+                .prefHeight(sidebarScroll.getViewportBounds().getWidth());
+        // +1: layout doubles are noisy, and a one-pixel flip-flop would
+        // relayout the whole sidebar on every pulse.
+        boolean shouldFit = viewport > content + 1;
+        if (sidebarScroll.isFitToHeight() != shouldFit) {
+            sidebarScroll.setFitToHeight(shouldFit);
         }
     }
 
@@ -4334,7 +4904,7 @@ private void openAdvancedLogDialog() {
 
         List<CalendarNote> notes = db.getNotesForDate(selectedDate);
         if (notes.isEmpty()) {
-            Label empty = new Label("No notes for this date yet.");
+            Label empty = new Label("No notes for this date yet. Use + Note to add one.");
             empty.getStyleClass().add("empty-notes-label");
             notesContainer.getChildren().add(empty);
             return;

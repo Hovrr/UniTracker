@@ -56,9 +56,21 @@ public final class AppSettings {
 
     // Focus Timer
     public static final String KEY_TIMER_MINUTES = "timer.minutes";
+    /** v3.0 - COUNTDOWN or STOPWATCH; the timer panel's last mode. */
+    public static final String KEY_TIMER_MODE = "timer.mode";
+    /** v3.0 - what Stop and Log does: AUTO, CONFIRM or TIME_ONLY. */
+    public static final String KEY_STOPWATCH_LOG_MODE = "stopwatch.logMode";
     public static final String KEY_TIMER_DEFAULT_POINTS = "timer.defaultPoints";
     public static final String KEY_TIMER_POINTS_PREFIX = "timer.points.";
     public static final String KEY_POINTS_PER_LEVEL = "level.pointsPerLevel";
+
+    // Auto-pause (v3.0)
+    public static final String KEY_AUTOPAUSE_IDLE_ENABLED = "autopause.idleEnabled";
+    public static final String KEY_AUTOPAUSE_IDLE_MINUTES = "autopause.idleMinutes";
+    public static final String KEY_AUTOPAUSE_FOCUS_ENABLED = "autopause.focusEnabled";
+    public static final String KEY_AUTOPAUSE_FOCUS_APPS = "autopause.focusApps";
+    public static final String KEY_AUTOPAUSE_AUTO_RESUME = "autopause.autoResume";
+    public static final String KEY_AUTOPAUSE_TRIM_IDLE = "autopause.trimIdle";
 
     // Audio
     public static final String KEY_MUTED = "sound.muted";
@@ -251,6 +263,54 @@ public final class AppSettings {
      *  hand-edited value cannot produce a zero-length or week-long session. */
     public static int timerMinutes() {
         return clamp(getInt(KEY_TIMER_MINUTES, DEFAULT_TIMER_MINUTES), 1, 600);
+    }
+
+    /** The last timer mode the user chose, defaulting to the countdown. */
+    public static FocusTimerState.TimerMode timerMode() {
+        return FocusTimerState.TimerMode.parse(
+                getString(KEY_TIMER_MODE, FocusTimerState.TimerMode.COUNTDOWN.name()));
+    }
+
+    /** What a stopwatch log should do with its elapsed time. */
+    public static FocusTimerState.StopwatchLogMode stopwatchLogMode() {
+        return FocusTimerState.StopwatchLogMode.parse(
+                getString(KEY_STOPWATCH_LOG_MODE,
+                        FocusTimerState.StopwatchLogMode.AUTO.name()));
+    }
+
+    public static boolean autoPauseIdleEnabled() {
+        return getBoolean(KEY_AUTOPAUSE_IDLE_ENABLED, false);
+    }
+
+    public static int autoPauseIdleMinutes() {
+        return clamp(getInt(KEY_AUTOPAUSE_IDLE_MINUTES, 3), 1, 60);
+    }
+
+    public static boolean autoPauseFocusEnabled() {
+        return getBoolean(KEY_AUTOPAUSE_FOCUS_ENABLED, false);
+    }
+
+    public static String autoPauseFocusApps() {
+        return getString(KEY_AUTOPAUSE_FOCUS_APPS, "");
+    }
+
+    public static boolean autoPauseAutoResume() {
+        return getBoolean(KEY_AUTOPAUSE_AUTO_RESUME, true);
+    }
+
+    public static boolean autoPauseTrimIdle() {
+        return getBoolean(KEY_AUTOPAUSE_TRIM_IDLE, true);
+    }
+
+    /** The rules snapshot the auto-pause engine evaluates once per second. */
+    public static AutoPauseEngine.Rules autoPauseRules() {
+        return new AutoPauseEngine.Rules(
+                autoPauseIdleEnabled(),
+                autoPauseIdleMinutes() * 60L,
+                autoPauseFocusEnabled(),
+                AutoPauseEngine.parseEntries(autoPauseFocusApps()),
+                autoPauseAutoResume(),
+                autoPauseTrimIdle());
     }
 
     /**

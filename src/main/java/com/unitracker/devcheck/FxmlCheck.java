@@ -3233,8 +3233,14 @@ private static boolean checkChartRegainsHeightAfterMultiSkillModes(
             // blank panel, which is how a malformed settings screen ships.
             javafx.scene.control.TabPane tabs =
                     (javafx.scene.control.TabPane) root.lookup("#tabPane");
-            if (tabs.getTabs().size() != 3) {
-                System.out.println("SETTINGS_FAIL: expected 3 tabs, found " + tabs.getTabs().size());
+            if (tabs.getTabs().size() != 4) {
+                System.out.println("SETTINGS_FAIL: expected 4 tabs, found " + tabs.getTabs().size());
+                return false;
+            }
+            boolean hasAutoPause = tabs.getTabs().stream()
+                    .anyMatch(tab -> "Auto-Pause".equals(tab.getText()));
+            if (!hasAutoPause) {
+                System.out.println("SETTINGS_FAIL: the Auto-Pause tab is missing");
                 return false;
             }
             for (javafx.scene.control.Tab tab : tabs.getTabs()) {

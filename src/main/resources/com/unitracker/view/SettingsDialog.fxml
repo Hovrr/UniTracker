@@ -181,6 +181,17 @@
                     <Label text="How many points a completed session is worth, and how fast you level up."
                            styleClass="settings-hint" wrapText="true"/>
 
+                    <HBox alignment="CENTER_LEFT" spacing="12">
+                        <Label text="Timer mode" styleClass="settings-label" minWidth="180"/>
+                        <ComboBox fx:id="timerModeCombo" styleClass="settings-combo"
+                                  HBox.hgrow="ALWAYS" maxWidth="Infinity">
+                            <tooltip><Tooltip text="Focus timer counts down; Stopwatch counts up and keeps elapsed time across pauses"/></tooltip>
+                        </ComboBox>
+                    </HBox>
+                    <Label fx:id="timerModeHint" styleClass="settings-hint" wrapText="true" maxWidth="540"/>
+
+                    <Separator/>
+
                     <GridPane styleClass="settings-grid" hgap="12" vgap="10">
                         <columnConstraints>
                             <ColumnConstraints minWidth="180" hgrow="ALWAYS"/>
@@ -198,6 +209,12 @@
                                  styleClass="settings-spinner" GridPane.rowIndex="1" GridPane.columnIndex="1">
                             <tooltip><Tooltip text="Any duration without its own reward is scaled from this, pro rata"/></tooltip>
                         </Spinner>
+
+                        <Label text="Stopwatch logging" styleClass="settings-label" GridPane.rowIndex="2" GridPane.columnIndex="0"/>
+                        <ComboBox fx:id="stopwatchLogCombo" styleClass="settings-combo"
+                                  maxWidth="Infinity" GridPane.rowIndex="2" GridPane.columnIndex="1">
+                            <tooltip><Tooltip text="Auto awards points, Confirm fills the log form, Time only writes a zero-point session"/></tooltip>
+                        </ComboBox>
                     </GridPane>
 
                     <Separator/>
@@ -216,6 +233,45 @@
                             <tooltip><Tooltip text="Go back to the pro-rata baseline for every duration"/></tooltip>
                         </Button>
                     </HBox>
+                </VBox>
+            </Tab>
+
+            <!-- ============================================================ -->
+            <!-- AUTO-PAUSE                                                    -->
+            <!-- ============================================================ -->
+            <Tab text="Auto-Pause">
+                <VBox styleClass="glass-panel settings-tab" spacing="12">
+
+                    <Label text="Auto-pause" styleClass="panel-title"/>
+                    <Label text="Pause the stopwatch when you stop interacting or leave your focus apps. Rules are evaluated once per second while a stopwatch is running."
+                           styleClass="settings-hint" wrapText="true"/>
+
+                    <CheckBox fx:id="autoPauseIdleCheck" text="Pause after a period of inactivity"
+                              styleClass="settings-toggle"/>
+                    <HBox alignment="CENTER_LEFT" spacing="12">
+                        <Label text="Idle threshold" styleClass="settings-label" minWidth="180"/>
+                        <ComboBox fx:id="autoPauseIdleCombo" styleClass="settings-combo"
+                                  HBox.hgrow="ALWAYS" maxWidth="Infinity"/>
+                    </HBox>
+
+                    <Separator/>
+
+                    <CheckBox fx:id="autoPauseFocusCheck"
+                              text="Pause when the foreground app is not on the allowlist"
+                              styleClass="settings-toggle"/>
+                    <Label text="One process name or title: pattern per line, for example Code.exe or title:Figma. Applied when the field loses focus."
+                           styleClass="settings-hint" wrapText="true"/>
+                    <TextArea fx:id="autoPauseAppsArea" styleClass="settings-text-area"
+                              prefRowCount="4" wrapText="true"/>
+
+                    <Separator/>
+
+                    <CheckBox fx:id="autoPauseResumeCheck"
+                              text="Resume automatically when the condition clears"
+                              styleClass="settings-toggle"/>
+                    <CheckBox fx:id="autoPauseTrimCheck"
+                              text="Do not count idle time beyond the threshold"
+                              styleClass="settings-toggle"/>
                 </VBox>
             </Tab>
 

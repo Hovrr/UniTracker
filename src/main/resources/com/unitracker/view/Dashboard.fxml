@@ -10,6 +10,8 @@
 <?import javafx.scene.control.Tooltip?>
 <?import javafx.scene.control.ComboBox?>
 <?import javafx.scene.control.Label?>
+<?import javafx.scene.control.MenuButton?>
+<?import javafx.scene.control.MenuItem?>
 <?import javafx.scene.control.ProgressBar?>
 <?import javafx.scene.control.ScrollPane?>
 <?import javafx.scene.control.Slider?>
@@ -65,25 +67,34 @@
                           onAction="#handleToggleMute">
                 <tooltip><Tooltip text="Mute or unmute the interface sounds"/></tooltip>
             </ToggleButton>
-            <Button fx:id="tipsButton" text="Tips" styleClass="secondary-button"
-                    onAction="#handleShowTips">
-                <tooltip><Tooltip text="Hidden interactions and keyboard shortcuts"/></tooltip>
-            </Button>
             <Region HBox.hgrow="ALWAYS"/>
             <Button fx:id="undoButton" text="&#8630; Undo" styleClass="secondary-button" onAction="#handleUndo"/>
             <Button fx:id="redoButton" text="&#8631; Redo" styleClass="secondary-button" onAction="#handleRedo"/>
             <Button text="&#8635; Refresh" styleClass="secondary-button" onAction="#handleRefreshAndClearCache">
                 <tooltip><Tooltip text="Re-read everything from SQLite and re-render the whole dashboard"/></tooltip>
             </Button>
+            <!-- Help sits with the utility cluster, not at the start of the
+                 window: it is a destination, not the app's identity. -->
+            <Button fx:id="tipsButton" text="Tips" styleClass="secondary-button"
+                    onAction="#handleShowTips">
+                <tooltip><Tooltip text="Hidden interactions and keyboard shortcuts"/></tooltip>
+            </Button>
             <Region minWidth="8" maxWidth="8"/>
-            <Button text="Save" styleClass="secondary-button" onAction="#handleSaveState"/>
-            <Button text="Import .utrack" styleClass="secondary-button" onAction="#handleImportUtrack"/>
-            <Button text="Export .utrack" styleClass="secondary-button" onAction="#handleExportUtrack"/>
-            <Button text="Export PDF" styleClass="secondary-button" onAction="#handleExportPdf"/>
+            <!-- Data actions are one menu, not four peer buttons: Save,
+                 Import, Export and PDF all move the same thing (the user's
+                 data) and none of them is the screen's primary action. -->
+            <MenuButton text="Data" styleClass="secondary-button, data-menu">
+                <items>
+                    <MenuItem text="Save" onAction="#handleSaveState"/>
+                    <MenuItem text="Import .utrack" onAction="#handleImportUtrack"/>
+                    <MenuItem text="Export .utrack" onAction="#handleExportUtrack"/>
+                    <MenuItem text="Export PDF" onAction="#handleExportPdf"/>
+                </items>
+            </MenuButton>
             <!-- v2.0: the settings entry point. Every setting in the dialog is
                  write-through, so nothing here needs an Apply counterpart and
                  the dashboard re-syncs itself when the dialog closes. -->
-            <Button text="Settings" styleClass="secondary-button" onAction="#handleOpenSettings">
+            <Button text="&#9881;" styleClass="icon-button" onAction="#handleOpenSettings">
                 <tooltip><Tooltip text="Animations, interface size, focus-timer rewards and progress presets"/></tooltip>
             </Button>
         </HBox>
@@ -119,10 +130,13 @@
                  screen has.
 
                  fitToWidth=true so the column keeps the full 380px width and
-                 no horizontal scrollbar appears. fitToHeight is deliberately
-                 NOT set: leaving it false lets the column be as tall as its
-                 content and scroll, instead of being squeezed to the viewport
-                 and clipping the third section out of existence.
+                 no horizontal scrollbar appears. fitToHeight is toggled at
+                 runtime by updateSidebarFitToHeight(): false whenever the
+                 column is taller than the viewport, so it keeps scrolling
+                 instead of being squeezed and clipping the third section out
+                 of existence; true only when the viewport has room to spare,
+                 so Sticky Notes fills a tall 2K window instead of leaving a
+                 dead band below it.
 
                  prefWidth/minWidth/maxWidth live HERE, on the node that
                  participates in the HBox layout - not on the inner VBox, which
@@ -233,11 +247,30 @@
                          meant it was invisible to anyone reading this file and
                          silently stopped existing if the pane's content shape
                          ever changed. Nothing is created in Java here now. -->
-                    <HBox alignment="CENTER_LEFT" spacing="8">
+                    <HBox alignment="CENTER_LEFT" spacing="6">
+                        <!-- v3.0: mode switch. Kept in this row on purpose so the
+                             timer card gains no height at 1080p. The duration
+                             combo is hidden while the stopwatch is active. -->
+                        <ToggleButton fx:id="focusModeToggle" text="Focus"
+                                      styleClass="timer-mode-toggle"
+                                      onAction="#handleTimerModeFocus">
+                            <tooltip><Tooltip text="Countdown mode - a fixed focus block"/></tooltip>
+                        </ToggleButton>
+                        <ToggleButton fx:id="stopwatchModeToggle" text="Stopwatch"
+                                      styleClass="timer-mode-toggle"
+                                      onAction="#handleTimerModeStopwatch">
+                            <tooltip><Tooltip text="Count-up mode - open-ended time tracking"/></tooltip>
+                        </ToggleButton>
                         <ComboBox fx:id="timerDurationCombo" styleClass="depth-level-combo"
                                   HBox.hgrow="ALWAYS" maxWidth="Infinity">
                             <tooltip><Tooltip text="How long one focus block lasts"/></tooltip>
                         </ComboBox>
+                        <Button fx:id="stopwatchLogButton" text="Log"
+                                styleClass="accent-button, compact-button"
+                                HBox.hgrow="ALWAYS" maxWidth="Infinity"
+                                visible="false" managed="false" onAction="#handleStopwatchLog">
+                            <tooltip><Tooltip text="Log the stopwatch time to the selected skill"/></tooltip>
+                        </Button>
                         <Button fx:id="timerSettingsButton" text="&#9881;" styleClass="icon-button"
                                 onAction="#handleTimerSettings">
                             <tooltip><Tooltip text="Points per session and points needed per level"/></tooltip>
@@ -245,8 +278,12 @@
                     </HBox>
                     <ProgressBar fx:id="pomodoroProgressBar" progress="0" maxWidth="Infinity"
                                  styleClass="pomodoro-bar"/>
-                    <Label fx:id="levelProgressLabel" text="0 / 100 pts to Lv.2"
-                           styleClass="metric-label"/>
+                    <HBox alignment="CENTER_LEFT" spacing="8">
+                        <Label fx:id="levelProgressLabel" text="0 / 100 pts to Lv.2"
+                               styleClass="metric-label"/>
+                        <Region HBox.hgrow="ALWAYS"/>
+                        <Label fx:id="timerStatusLabel" styleClass="timer-status"/>
+                    </HBox>
 
                     <!-- v2.0: window-management control, deliberately LAST in the
                          pane and full-width, so it reads as a panel-level action
@@ -280,25 +317,23 @@
                     <Label fx:id="compactNotesHint" styleClass="empty-notes-label"
                            text="Pane too short - expand it or collapse another to see the day's notes."
                            wrapText="true" visible="false" managed="false"/>
-                    <!-- prefHeight AND maxHeight, so the list has a usable height when there IS
-                         room and a hard ceiling when there is not.
+                    <!-- prefHeight only, and the absence of maxHeight is
+                         deliberate. 240px is the budget that lets Calendar
+                         (~300px) plus Focus Timer (~330px) plus this list and
+                         its pane chrome fit inside a ~900px 1080p viewport;
+                         FxmlCheck asserts that.
 
-                         The maxHeight is the load-bearing half. The ScrollPane's
-                         preferred height is its CONTENT's preferred height, and a
-                         day's notes are unbounded, so left to itself this list
-                         asks for as much height as there are notes - which is
-                         what pushed the column past the screen in the first
-                         place.
-
-                         300px is the budget that lets Calendar (~300px) plus
-                         Focus Timer (~330px) plus this list and its pane chrome
-                         fit inside a ~900px 1080p viewport. A taller list is
-                         still reachable: the sidebar viewport scrolls, and the
-                         pinned-notes section above stays visible regardless.
-                         Measured, not guessed - FxmlCheck asserts the resulting
-                         column height against the 1080p viewport. -->
+                         A day's notes are unbounded, so this ScrollPane's own
+                         preferred height is its CONTENT's preferred height.
+                         Capping it used to be how the column was stopped from
+                         pushing past the screen. Now the sidebar ScrollPane
+                         scrolls whenever its content is taller than its
+                         viewport, and notesPane is the designated VBox grower,
+                         so the cap only robbed tall 2K windows of the space
+                         they actually have. At 1080p fitToHeight stays false
+                         and the column scrolls exactly as before. -->
                     <ScrollPane fitToWidth="true" styleClass="notes-scroll" VBox.vgrow="ALWAYS"
-                                prefHeight="240" maxHeight="300">
+                                prefHeight="240">
                         <VBox fx:id="notesContainer" spacing="10"/>
                     </ScrollPane>
                 </VBox>
@@ -461,13 +496,18 @@
                          zoom rows appear and disappear per chart type. -->
                     <VBox fx:id="chartControlsPane" spacing="10" SplitPane.resizableWithParent="false">
                         <!-- Collapsible, category-grouped skill filter for Comb-Shaped/Skill-Tree/Radar -->
+                        <!-- maxHeight caps the checklist's preferred height: it
+                             still grows and scrolls with its content, but it can
+                             no longer claim half the column and squeeze the chart
+                             in the multi-skill modes. -->
                         <ScrollPane fx:id="filterScrollPane" fitToWidth="true" styleClass="filter-scroll"
+                                    maxHeight="180"
                                     VBox.vgrow="ALWAYS" visible="false" managed="false">
                             <VBox fx:id="filterCategoriesBox" spacing="4"/>
                         </ScrollPane>
 
                         <!-- Zoom + H/V spacing controls -->
-                        <HBox fx:id="zoomControlsRow" spacing="14" alignment="CENTER_LEFT" styleClass="zoom-row"
+                        <FlowPane fx:id="zoomControlsRow" hgap="14" vgap="8" alignment="CENTER_LEFT" styleClass="zoom-row"
                               visible="false" managed="false">
                             <HBox spacing="4" alignment="CENTER_LEFT">
                                 <Button text="-" styleClass="icon-button zoom-button" onAction="#handleZoomOut"/>
@@ -495,7 +535,7 @@
                                         blockIncrement="0.05" prefWidth="130"/>
                             </HBox>
                             <CheckBox fx:id="rotateLabelsCheckBox" text="Rotate Text" styleClass="rotate-checkbox"/>
-                        </HBox>
+                        </FlowPane>
                     </VBox>
 
                     <!-- ITEM 5: minHeight is a floor, not a preference - it stops the

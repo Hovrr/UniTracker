@@ -20,6 +20,7 @@ import javafx.scene.control.ListCell;
 import javafx.scene.control.ListView;
 import javafx.scene.control.Spinner;
 import javafx.scene.control.SpinnerValueFactory;
+import javafx.scene.control.TextArea;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.VBox;
 
@@ -78,6 +79,15 @@ public class SettingsDialogController {
     @FXML private Spinner<Double> baselinePointsSpinner;
     @FXML private VBox rewardGrid;
     @FXML private Button clearRewardsButton;
+    @FXML private ComboBox<FocusTimerState.TimerMode> timerModeCombo;
+    @FXML private Label timerModeHint;
+    @FXML private ComboBox<FocusTimerState.StopwatchLogMode> stopwatchLogCombo;
+    @FXML private CheckBox autoPauseIdleCheck;
+    @FXML private ComboBox<Integer> autoPauseIdleCombo;
+    @FXML private CheckBox autoPauseFocusCheck;
+    @FXML private TextArea autoPauseAppsArea;
+    @FXML private CheckBox autoPauseResumeCheck;
+    @FXML private CheckBox autoPauseTrimCheck;
 
     // ---- Progress Presets ----
     @FXML private ComboBox<ProgressPreset> defaultCurveCombo;
@@ -182,6 +192,7 @@ public class SettingsDialogController {
     private void initialize() {
         loadAppearanceTab();
         loadTimerTab();
+        loadAutoPauseTab();
         loadPresetTab();
     }
 
@@ -375,6 +386,55 @@ public class SettingsDialogController {
                         + ProgressPreset.trimPoints(value) + " pts.");
             });
 
+            timerModeCombo.setItems(FXCollections.observableArrayList(
+                    FocusTimerState.TimerMode.values()));
+            timerModeCombo.setConverter(new javafx.util.StringConverter<>() {
+                @Override
+                public String toString(FocusTimerState.TimerMode mode) {
+                    if (mode == null) return "";
+                    return mode == FocusTimerState.TimerMode.STOPWATCH
+                            ? "Stopwatch (counts up)" : "Focus timer (counts down)";
+                }
+
+                @Override
+                public FocusTimerState.TimerMode fromString(String text) {
+                    return null;
+                }
+            });
+            timerModeCombo.setValue(AppSettings.timerMode());
+            timerModeCombo.valueProperty().addListener((obs, old, chosen) -> {
+                if (loading || chosen == null) return;
+                AppSettings.set(AppSettings.KEY_TIMER_MODE, chosen.name());
+                updateTimerModeHint(chosen);
+                statusHint("Timer mode set to " + chosen.name() + ".");
+            });
+            updateTimerModeHint(AppSettings.timerMode());
+
+            stopwatchLogCombo.setItems(FXCollections.observableArrayList(
+                    FocusTimerState.StopwatchLogMode.values()));
+            stopwatchLogCombo.setConverter(new javafx.util.StringConverter<>() {
+                @Override
+                public String toString(FocusTimerState.StopwatchLogMode mode) {
+                    if (mode == null) return "";
+                    return switch (mode) {
+                        case AUTO -> "Auto (award points)";
+                        case CONFIRM -> "Confirm before logging";
+                        case TIME_ONLY -> "Time only (no points)";
+                    };
+                }
+
+                @Override
+                public FocusTimerState.StopwatchLogMode fromString(String text) {
+                    return null;
+                }
+            });
+            stopwatchLogCombo.setValue(AppSettings.stopwatchLogMode());
+            stopwatchLogCombo.valueProperty().addListener((obs, old, chosen) -> {
+                if (loading || chosen == null) return;
+                AppSettings.set(AppSettings.KEY_STOPWATCH_LOG_MODE, chosen.name());
+                statusHint("Stopwatch logging set to " + chosen.name() + ".");
+            });
+
             buildRewardRows();
         } finally {
             loading = false;
@@ -394,7 +454,9 @@ public class SettingsDialogController {
                     AppSettings.KEY_UI_SCALE,
                     AppSettings.KEY_ANIMATIONS_ENABLED,
                     AppSettings.KEY_FLOATING_TIMER_OPEN,
-                    AppSettings.KEY_TIMER_TOAST));
+                    AppSettings.KEY_TIMER_TOAST,
+                    AppSettings.KEY_TIMER_MODE,
+                    AppSettings.KEY_STOPWATCH_LOG_MODE));
             for (int minutes : FocusTimerState.AVAILABLE_MINUTES) {
                 String key = AppSettings.KEY_TIMER_POINTS_PREFIX + minutes;
                 keep.remove(key);
@@ -405,6 +467,14 @@ public class SettingsDialogController {
             buildRewardRows();
             statusHint("All per-duration overrides cleared - every duration scales from the baseline again.");
         });
+    }
+
+    private void updateTimerModeHint(FocusTimerState.TimerMode mode) {
+        if (timerModeHint == null) return;
+        timerModeHint.setText(mode == FocusTimerState.TimerMode.STOPWATCH
+                ? "The Stopwatch counts up and keeps its elapsed time across pauses. "
+                  + "The mode switch lives in the timer panel."
+                : "The Focus timer counts down from the selected duration and rewards points on completion.");
     }
 
     /**
@@ -457,6 +527,71 @@ public class SettingsDialogController {
             }
         } finally {
             loading = wasLoading;
+        }
+    }
+
+    // -----------------------------------------------------------------
+    //  Auto-pause
+    // -----------------------------------------------------------------
+
+    private void loadAutoPauseTab() {
+        loading = true;
+        try {
+            autoPauseIdleCheck.setSelected(AppSettings.autoPauseIdleEnabled());
+            autoPauseIdleCheck.selectedProperty().addListener((obs, old, on) -> {
+                if (loading) return;
+                AppSettings.set(AppSettings.KEY_AUTOPAUSE_IDLE_ENABLED, on);
+                statusHint("Idle auto-pause " + (on ? "enabled." : "disabled."));
+            });
+
+            autoPauseIdleCombo.setItems(FXCollections.observableArrayList(1, 3, 5, 10));
+            autoPauseIdleCombo.setConverter(new javafx.util.StringConverter<>() {
+                @Override
+                public String toString(Integer minutes) {
+                    if (minutes == null) return "";
+                    return minutes + (minutes == 1 ? " minute" : " minutes");
+                }
+
+                @Override
+                public Integer fromString(String text) {
+                    return null;
+                }
+            });
+            autoPauseIdleCombo.setValue(AppSettings.autoPauseIdleMinutes());
+            autoPauseIdleCombo.valueProperty().addListener((obs, old, chosen) -> {
+                if (loading || chosen == null) return;
+                AppSettings.set(AppSettings.KEY_AUTOPAUSE_IDLE_MINUTES, chosen);
+                statusHint("Idle threshold set to " + chosen + " minutes.");
+            });
+
+            autoPauseFocusCheck.setSelected(AppSettings.autoPauseFocusEnabled());
+            autoPauseFocusCheck.selectedProperty().addListener((obs, old, on) -> {
+                if (loading) return;
+                AppSettings.set(AppSettings.KEY_AUTOPAUSE_FOCUS_ENABLED, on);
+                statusHint("Focus auto-pause " + (on ? "enabled." : "disabled."));
+            });
+
+            autoPauseAppsArea.setText(AppSettings.autoPauseFocusApps());
+            autoPauseAppsArea.focusedProperty().addListener((obs, was, focused) -> {
+                if (!focused && !loading) {
+                    AppSettings.set(AppSettings.KEY_AUTOPAUSE_FOCUS_APPS,
+                            autoPauseAppsArea.getText());
+                }
+            });
+
+            autoPauseResumeCheck.setSelected(AppSettings.autoPauseAutoResume());
+            autoPauseResumeCheck.selectedProperty().addListener((obs, old, on) -> {
+                if (loading) return;
+                AppSettings.set(AppSettings.KEY_AUTOPAUSE_AUTO_RESUME, on);
+            });
+
+            autoPauseTrimCheck.setSelected(AppSettings.autoPauseTrimIdle());
+            autoPauseTrimCheck.selectedProperty().addListener((obs, old, on) -> {
+                if (loading) return;
+                AppSettings.set(AppSettings.KEY_AUTOPAUSE_TRIM_IDLE, on);
+            });
+        } finally {
+            loading = false;
         }
     }
 

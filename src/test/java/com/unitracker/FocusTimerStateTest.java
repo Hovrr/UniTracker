@@ -1,5 +1,6 @@
 package com.unitracker;
 
+import com.unitracker.db.DatabaseHelper;
 import com.unitracker.util.FocusTimerState;
 import com.unitracker.util.FocusTimerState.RestoreAction;
 import org.junit.jupiter.api.DisplayName;
@@ -199,6 +200,103 @@ class FocusTimerStateTest {
             RestoreAction action = FocusTimerState.restore(null, 0L, T0, false);
             assertEquals(RestoreAction.Kind.NONE, action.kind());
             assertFalse(action.hasSomethingToRestore());
+        }
+    }
+
+    @Nested
+    @DisplayName("stopwatch")
+    class Stopwatch {
+
+        @Test
+        @DisplayName("elapsed time is the bank plus the live segment")
+        void elapsedAddsSegment() {
+            assertEquals(120L, FocusTimerState.elapsedSeconds(90L, at(100), at(130)));
+        }
+
+        @Test
+        @DisplayName("without a live segment only the bank counts")
+        void elapsedWithoutSegment() {
+            assertEquals(90L, FocusTimerState.elapsedSeconds(90L, null, at(130)));
+        }
+
+        @Test
+        @DisplayName("a clock adjustment can never make elapsed time negative")
+        void elapsedIsMonotonic() {
+            assertEquals(90L, FocusTimerState.elapsedSeconds(90L, at(200), at(100)));
+            assertEquals(0L, FocusTimerState.elapsedSeconds(-5L, null, at(100)));
+        }
+
+        @Test
+        @DisplayName("pausing banks the whole live segment")
+        void pauseBanksSegment() {
+            assertEquals(130L, FocusTimerState.bankedElapsed(90L, at(100), at(140)));
+        }
+
+        @Test
+        @DisplayName("THE CRASH RULE: recovery trusts only the last heartbeat plus grace")
+        void crashRecoveryStopsAtHeartbeat() {
+            // The segment started at T0 and the app was shut for an hour. The
+            // last heartbeat was 10s into it, so only that plus one grace
+            // interval is trusted - a fresh heartbeat would legitimately
+            // extend the ceiling to now.
+            long elapsed = FocusTimerState.recoveredElapsedSeconds(
+                    60L, T0, at(10), at(3600), FocusTimerState.HEARTBEAT_GRACE_SECONDS);
+            assertEquals(85L, elapsed,
+                    "downtime after the heartbeat must not be billed as focus time");
+        }
+
+        @Test
+        @DisplayName("without a heartbeat nothing past the bank is trusted")
+        void crashRecoveryWithoutHeartbeat() {
+            assertEquals(60L, FocusTimerState.recoveredElapsedSeconds(
+                    60L, T0, null, at(3600), 15L));
+        }
+
+        @Test
+        @DisplayName("idle trimming removes only the time past the threshold")
+        void idleTrim() {
+            assertEquals(0L, FocusTimerState.trimIdleSeconds(120L, 180L));
+            assertEquals(60L, FocusTimerState.trimIdleSeconds(240L, 180L));
+            assertEquals(at(60), FocusTimerState.trimmedPauseInstant(at(240), 240L, 60L),
+                    "the pause is accounted at last input plus threshold, not at detection");
+        }
+
+        @Test
+        @DisplayName("a paused stopwatch restores its bank and pause reason")
+        void restorePaused() {
+            DatabaseHelper.TimerSessionState stored = new DatabaseHelper.TimerSessionState(
+                    1L, 2, "Sub", 0, 0, 0, true, 0,
+                    "STOPWATCH", 300L, 0L, 0L, "IDLE");
+            FocusTimerState.StopwatchRestore restored =
+                    FocusTimerState.restoreStopwatchFrom(stored, T0);
+            assertEquals(300L, restored.elapsedSeconds());
+            assertEquals(FocusTimerState.PauseReason.IDLE, restored.pauseReason());
+        }
+
+        @Test
+        @DisplayName("a running stopwatch restores as crash-paused, never as running")
+        void restoreRunning() {
+            DatabaseHelper.TimerSessionState stored = new DatabaseHelper.TimerSessionState(
+                    1L, 2, "Sub", 0, 0, 0, false, 0,
+                    "STOPWATCH", 300L, FocusTimerState.toEpochMillis(at(1000)),
+                    FocusTimerState.toEpochMillis(at(1010)), "NONE");
+            FocusTimerState.StopwatchRestore restored =
+                    FocusTimerState.restoreStopwatchFrom(stored, at(5000));
+            assertEquals(325L, restored.elapsedSeconds(),
+                    "only the heartbeat window is trusted after an unexpected exit");
+            assertEquals(FocusTimerState.PauseReason.CRASH, restored.pauseReason());
+        }
+
+        @Test
+        @DisplayName("a countdown row is not a stopwatch restore")
+        void countdownIsIgnored() {
+            DatabaseHelper.TimerSessionState stored = new DatabaseHelper.TimerSessionState(
+                    1L, 2, "Sub", 1500, 0, 0, false, 0,
+                    "COUNTDOWN", 0L, 0L, 0L, "NONE");
+            FocusTimerState.StopwatchRestore restored =
+                    FocusTimerState.restoreStopwatchFrom(stored, T0);
+            assertEquals(0L, restored.elapsedSeconds());
+            assertEquals(FocusTimerState.PauseReason.NONE, restored.pauseReason());
         }
     }
 

@@ -74,6 +74,8 @@ public class FloatingTimerController {
     private long lastRenderedSeconds = Long.MIN_VALUE;
     private FocusTimerState.Phase lastPhase = null;
     private String lastStateText = null;
+    /** Which mode produced lastRenderedSeconds, so a mode switch cannot skip a repaint. */
+    private boolean lastRenderWasStopwatch = false;
 
     /**
      * True once the drag handlers are installed. Guards against a double
@@ -201,12 +203,47 @@ public class FloatingTimerController {
         // dirties the layout, and this widget redraws sixty times a second
         // underneath, so writing an identical string sixty times a second is
         // pure waste.
-        if (remainingSeconds != lastRenderedSeconds) {
+        if (remainingSeconds != lastRenderedSeconds || lastRenderWasStopwatch) {
             lastRenderedSeconds = remainingSeconds;
+            lastRenderWasStopwatch = false;
             clockLabel.setText(FocusTimerState.formatClock(remainingSeconds));
             progressBar.setProgress(FocusTimerState.progress(remainingSeconds, totalSeconds));
         }
+        renderState(phase, skillName, stateText);
+    }
 
+    /**
+     * Renders one stopwatch tick.
+     *
+     * <p>The clock counts UP, so it cannot reuse the countdown's
+     * remaining/total split: the value IS the elapsed time. The progress bar
+     * shows progress through the current hour, which keeps it moving without
+     * inventing a target the user never asked for.
+     */
+    public void updateStopwatch(long elapsedSeconds, FocusTimerState.Phase phase,
+                                String skillName, String stateText) {
+        if (!Platform.isFxApplicationThread()) {
+            final long e = elapsedSeconds;
+            final FocusTimerState.Phase p = phase;
+            final String skill = skillName;
+            final String state = stateText;
+            Platform.runLater(() -> updateStopwatch(e, p, skill, state));
+            return;
+        }
+        if (card == null || phase == null) {
+            return;
+        }
+        if (elapsedSeconds != lastRenderedSeconds || !lastRenderWasStopwatch) {
+            lastRenderedSeconds = elapsedSeconds;
+            lastRenderWasStopwatch = true;
+            clockLabel.setText(FocusTimerState.formatClock(elapsedSeconds));
+            progressBar.setProgress((elapsedSeconds % 3600) / 3600.0);
+        }
+        renderState(phase, skillName, stateText);
+    }
+
+    /** The parts shared by both modes: button label, skill name and status line. */
+    private void renderState(FocusTimerState.Phase phase, String skillName, String stateText) {
         // The button is rendered FROM the phase, and compared against the last
         // phase rather than the last `running` flag. Comparing phases is what
         // makes PAUSED and IDLE distinguishable: both are "not running", so a
@@ -506,6 +543,7 @@ public class FloatingTimerController {
         card.setOpacity(1.0);
         card.setTranslateY(0);
         lastRenderedSeconds = Long.MIN_VALUE;
+        lastRenderWasStopwatch = false;
         // Null, not a phase. The widget can be re-used across many sessions, and
         // a cached phase would let a reused widget skip rendering a state that
         // happens to match the one it last showed - while its clock, skill name

@@ -158,6 +158,7 @@ public class DatabaseHelper {
             migrateAddProgressLogCreatedAtColumnIfMissing();
             migrateAddProgressLogTimerSessionIdColumnIfMissing();
             migrateAddTimerPausedRemainingColumnIfMissing();
+            migrateAddTimerModeColumnsIfMissing();
             migrateFlatCategoriesToHierarchyIfNeeded();
             seedSampleDataIfEmpty();
             seedBuiltinPresetsIfEmpty();
@@ -539,6 +540,11 @@ public class DatabaseHelper {
                 started_at_utc        INTEGER NOT NULL,
                 paused                INTEGER NOT NULL DEFAULT 0,
                 paused_remaining_secs INTEGER NOT NULL DEFAULT 0,
+                mode                  TEXT NOT NULL DEFAULT 'COUNTDOWN',
+                accumulated_secs      INTEGER NOT NULL DEFAULT 0,
+                running_since_utc     INTEGER,
+                last_heartbeat_utc    INTEGER,
+                pause_reason          TEXT NOT NULL DEFAULT 'NONE',
                 status                TEXT NOT NULL DEFAULT 'RUNNING',
                 awarded_points        REAL NOT NULL DEFAULT 0.0,
                 created_at            TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -558,6 +564,36 @@ public class DatabaseHelper {
             // Expected after the first run.
         }
     }
+
+    /**
+     * v3.0: stopwatch state on the existing timer_sessions table.
+     *
+     * <p>Additive with defaults, so a v2.0.0 database upgrades in place and
+     * every old row reads back as a countdown. Each ALTER is caught
+     * individually: SQLite has no "ADD COLUMN IF NOT EXISTS", and one already
+     * present column must not stop the remaining ones from being added.
+     */
+    private void migrateAddTimerModeColumnsIfMissing() {
+        String[] columns = {
+                "mode TEXT NOT NULL DEFAULT 'COUNTDOWN'",
+                "accumulated_secs INTEGER NOT NULL DEFAULT 0",
+                "running_since_utc INTEGER",
+                "last_heartbeat_utc INTEGER",
+                "pause_reason TEXT NOT NULL DEFAULT 'NONE'"
+        };
+        try (Statement st = connection.createStatement()) {
+            for (String column : columns) {
+                try {
+                    st.execute("ALTER TABLE timer_sessions ADD COLUMN " + column + ";");
+                } catch (SQLException alreadyExists) {
+                    // Expected after the first run.
+                }
+            }
+        } catch (SQLException e) {
+            System.err.println("[DatabaseHelper] timer mode migration failed: " + e.getMessage());
+        }
+    }
+
     private static final String CREATE_TIMER_SESSIONS_ACTIVE_INDEX = """
             CREATE INDEX IF NOT EXISTS idx_timer_sessions_status
             ON timer_sessions(status, ends_at_utc);
@@ -2276,6 +2312,103 @@ public class DatabaseHelper {
     }
 
     /**
+     * v3.0: starts a stopwatch session.
+     *
+     * <p>{@code ends_at_utc} is 0 because a stopwatch has no deadline, and
+     * {@code running_since_utc} is the wall-clock anchor of the first live
+     * segment. The elapsed total is the sum of banked segments plus that
+     * anchor, so a pause never loses the seconds in the segment it closed.
+     */
+    public synchronized long startStopwatchSession(int skillId, String label) {
+        long now = System.currentTimeMillis();
+        String sql = """
+                INSERT INTO timer_sessions(skill_id, label, duration_secs, ends_at_utc,
+                                           started_at_utc, paused, status, mode,
+                                           accumulated_secs, running_since_utc,
+                                           last_heartbeat_utc, pause_reason)
+                VALUES (?,?,0,0,?,0,'RUNNING','STOPWATCH',0,?,?,'NONE');
+                """;
+        try (PreparedStatement ps = getConnection().prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+            if (skillId > 0) ps.setInt(1, skillId);
+            else ps.setNull(1, Types.INTEGER);
+            ps.setString(2, label);
+            ps.setLong(3, now);
+            ps.setLong(4, now);
+            ps.setLong(5, now);
+            ps.executeUpdate();
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                if (keys.next()) {
+                    long id = keys.getLong(1);
+                    finishOtherTimerSessions(id, "ABANDONED");
+                    return id;
+                }
+            }
+        } catch (SQLException e) {
+            System.err.println("[DatabaseHelper] startStopwatchSession failed: " + e.getMessage());
+        }
+        return -1;
+    }
+
+    /**
+     * v3.0: banks the live stopwatch segment and pauses the row.
+     *
+     * <p>The total is written together with the reason and the heartbeat, so
+     * a crash immediately after this call recovers exactly the banked value.
+     */
+    public synchronized boolean bankStopwatchSegment(long sessionId, long accumulatedSeconds,
+                                                     long lastHeartbeatEpochMillis, String pauseReason) {
+        String sql = "UPDATE timer_sessions SET accumulated_secs=?, duration_secs=?, "
+                + "paused=1, running_since_utc=NULL, paused_remaining_secs=0, "
+                + "last_heartbeat_utc=?, pause_reason=? WHERE id=?;";
+        try (PreparedStatement ps = getConnection().prepareStatement(sql)) {
+            ps.setLong(1, Math.max(0L, accumulatedSeconds));
+            ps.setLong(2, Math.max(0L, accumulatedSeconds));
+            ps.setLong(3, lastHeartbeatEpochMillis);
+            ps.setString(4, pauseReason == null ? "NONE" : pauseReason);
+            ps.setLong(5, sessionId);
+            return ps.executeUpdate() > 0;
+        } catch (SQLException e) {
+            System.err.println("[DatabaseHelper] bankStopwatchSegment failed: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /** v3.0: starts a new live segment for a paused stopwatch. */
+    public synchronized boolean resumeStopwatchSession(long sessionId, long runningSinceEpochMillis) {
+        String sql = "UPDATE timer_sessions SET paused=0, pause_reason='NONE', "
+                + "running_since_utc=?, last_heartbeat_utc=? WHERE id=?;";
+        try (PreparedStatement ps = getConnection().prepareStatement(sql)) {
+            ps.setLong(1, runningSinceEpochMillis);
+            ps.setLong(2, runningSinceEpochMillis);
+            ps.setLong(3, sessionId);
+            return ps.executeUpdate() > 0;
+        } catch (SQLException e) {
+            System.err.println("[DatabaseHelper] resumeStopwatchSession failed: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * v3.0: records that the process was alive at this instant.
+     *
+     * <p>Crash recovery trusts nothing past this timestamp plus one grace
+     * interval, which is what stops a stopwatch from billing a week of
+     * downtime as focus time.
+     */
+    public synchronized boolean heartbeatStopwatchSession(long sessionId, long heartbeatEpochMillis) {
+        String sql = "UPDATE timer_sessions SET last_heartbeat_utc=? "
+                + "WHERE id=? AND status='RUNNING' AND running_since_utc IS NOT NULL;";
+        try (PreparedStatement ps = getConnection().prepareStatement(sql)) {
+            ps.setLong(1, heartbeatEpochMillis);
+            ps.setLong(2, sessionId);
+            return ps.executeUpdate() > 0;
+        } catch (SQLException e) {
+            System.err.println("[DatabaseHelper] heartbeatStopwatchSession failed: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /**
      * Marks a session finished and records how many points it was worth.
      *
      * <p>WRITING awarded_points HERE, rather than only when the log row is
@@ -2325,7 +2458,8 @@ public class DatabaseHelper {
     public synchronized TimerSessionState loadActiveTimerSession() {
         String sql = """
                 SELECT id, skill_id, label, duration_secs, ends_at_utc, started_at_utc,
-                       paused, paused_remaining_secs
+                       paused, paused_remaining_secs, mode, accumulated_secs,
+                       running_since_utc, last_heartbeat_utc, pause_reason
                 FROM timer_sessions
                 WHERE status IN ('RUNNING','PAUSED')
                 ORDER BY ends_at_utc DESC
@@ -2343,7 +2477,12 @@ public class DatabaseHelper {
                         rs.getLong("ends_at_utc"),
                         rs.getLong("started_at_utc"),
                         rs.getInt("paused") == 1,
-                        rs.getLong("paused_remaining_secs"));
+                        rs.getLong("paused_remaining_secs"),
+                        rs.getString("mode"),
+                        rs.getLong("accumulated_secs"),
+                        rs.getLong("running_since_utc"),
+                        rs.getLong("last_heartbeat_utc"),
+                        rs.getString("pause_reason"));
             }
         } catch (SQLException e) {
             System.err.println("[DatabaseHelper] loadActiveTimerSession failed: " + e.getMessage());
@@ -2361,7 +2500,8 @@ public class DatabaseHelper {
         List<TimerSessionState> out = new ArrayList<>();
         String sql = """
                 SELECT id, skill_id, label, duration_secs, ends_at_utc, started_at_utc,
-                       paused, paused_remaining_secs
+                       paused, paused_remaining_secs, mode, accumulated_secs,
+                       running_since_utc, last_heartbeat_utc, pause_reason
                 FROM timer_sessions
                 ORDER BY started_at_utc DESC
                 LIMIT ?;
@@ -2379,7 +2519,12 @@ public class DatabaseHelper {
                             rs.getLong("ends_at_utc"),
                             rs.getLong("started_at_utc"),
                             rs.getInt("paused") == 1,
-                            rs.getLong("paused_remaining_secs")));
+                            rs.getLong("paused_remaining_secs"),
+                            rs.getString("mode"),
+                            rs.getLong("accumulated_secs"),
+                            rs.getLong("running_since_utc"),
+                            rs.getLong("last_heartbeat_utc"),
+                            rs.getString("pause_reason")));
                 }
             }
         } catch (SQLException e) {
@@ -2445,7 +2590,12 @@ public class DatabaseHelper {
             long endsAtEpochMillis,
             long startedAtEpochMillis,
             boolean paused,
-            long pausedRemainingSeconds
+            long pausedRemainingSeconds,
+            String mode,
+            long accumulatedSeconds,
+            long runningSinceEpochMillis,
+            long lastHeartbeatEpochMillis,
+            String pauseReason
     ) {
     }
 

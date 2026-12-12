@@ -173,12 +173,16 @@ public final class TimerStateCheck {
         testClockFormatting();
         testProgressCalculation();
         testDurationRounding();
+        testStopwatchElapsedArithmetic();
+        testStopwatchCrashRecovery();
+        testIdleTrimming();
 
         // Layer 2: the same guarantees, but through real SQLite.
         testSessionRoundTripsThroughTheDatabase();
         testAbandonedSessionIsNeverAwarded();
         testOnlyOneSessionIsLive();
         testCompletedSessionIsNotRestoredTwice();
+        testStopwatchRoundTripsThroughTheDatabase();
         // Layer 3: the floating widget's core promise.
         testTwoObserversSeeTheSameClock();
 
@@ -419,6 +423,44 @@ public final class TimerStateCheck {
         expect(1, FocusTimerState.toWholeMinutes(Duration.ZERO),
                 "a zero duration is clamped to 1 minute - a 0-minute timer would complete instantly");
         expect(90, FocusTimerState.toWholeMinutes(Duration.ofMinutes(90)), "90 minutes");
+    }
+
+    // =================================================================
+    //  LAYER 1b - the v3.0 stopwatch state model
+    // =================================================================
+
+    private static void testStopwatchElapsedArithmetic() {
+        expect(120L, FocusTimerState.elapsedSeconds(90L, plusSeconds(100), plusSeconds(130)),
+                "elapsed is the bank plus the live segment");
+        expect(90L, FocusTimerState.elapsedSeconds(90L, null, plusSeconds(130)),
+                "without a live segment only the bank counts");
+        expect(90L, FocusTimerState.elapsedSeconds(90L, plusSeconds(200), plusSeconds(100)),
+                "a backwards clock cannot make elapsed time shrink");
+        expect(130L, FocusTimerState.bankedElapsed(90L, plusSeconds(100), plusSeconds(140)),
+                "pausing banks the whole segment");
+    }
+
+    private static void testStopwatchCrashRecovery() {
+        // The app was shut for an hour with the stopwatch running. The last
+        // heartbeat was 10s into the segment, so only that plus one grace
+        // interval may be trusted - otherwise the downtime is billed as focus.
+        long elapsed = FocusTimerState.recoveredElapsedSeconds(
+                60L, T0, plusSeconds(10), plusSeconds(3600),
+                FocusTimerState.HEARTBEAT_GRACE_SECONDS);
+        expect(85L, elapsed, "crash recovery stops at the last heartbeat plus grace");
+        expect(60L, FocusTimerState.recoveredElapsedSeconds(
+                        60L, T0, null, plusSeconds(3600), 15L),
+                "without a heartbeat nothing past the bank is trusted");
+    }
+
+    private static void testIdleTrimming() {
+        expect(0L, FocusTimerState.trimIdleSeconds(120L, 180L),
+                "idle below the threshold trims nothing");
+        expect(60L, FocusTimerState.trimIdleSeconds(240L, 180L),
+                "only the time past the threshold is trimmed");
+        expect(plusSeconds(60),
+                FocusTimerState.trimmedPauseInstant(plusSeconds(240), 240L, 60L),
+                "the pause is accounted at last input plus threshold");
     }
 
     // =================================================================
@@ -673,5 +715,58 @@ public final class TimerStateCheck {
                 "a second startup finds no live session, so the award happens exactly once");
         expect(0.0, db.getCurrentPointsFor(List.of(sub.getId())).getOrDefault(sub.getId(), -1.0),
                 "and no points were granted by the restore itself - only the explicit log does that");
+    }
+
+    /**
+     * v3.0: the stopwatch row round-trips through the same table without
+     * disturbing the countdown contract.
+     */
+    private static void testStopwatchRoundTripsThroughTheDatabase() {
+        db.wipeAllData();
+        Skill sub = new Skill("Sub", Skill.NO_PARENT, 1000);
+        db.insertSkill(sub);
+
+        long id = db.startStopwatchSession(sub.getId(), "Sub");
+        expectTrue(id > 0, "a stopwatch session gets a usable row id");
+
+        DatabaseHelper.TimerSessionState running = db.loadActiveTimerSession();
+        expectTrue(running != null, "the stopwatch is the live session");
+        expect("STOPWATCH", running.mode(), "the row records its mode");
+        expect(0L, running.accumulatedSeconds(), "a fresh stopwatch has no banked time");
+        expectTrue(running.runningSinceEpochMillis() > 0,
+                "a running stopwatch records its segment start");
+        expectTrue(!running.paused(), "a fresh stopwatch is running");
+
+        long heartbeat = running.runningSinceEpochMillis() + 10_000L;
+        expectTrue(db.heartbeatStopwatchSession(id, heartbeat),
+                "the heartbeat is persisted");
+        DatabaseHelper.TimerSessionState beating = db.loadActiveTimerSession();
+        expect(heartbeat, beating.lastHeartbeatEpochMillis(),
+                "the heartbeat round-trips");
+
+        expectTrue(db.bankStopwatchSegment(id, 300L, heartbeat, "IDLE"),
+                "pausing banks the elapsed segment");
+        DatabaseHelper.TimerSessionState paused = db.loadActiveTimerSession();
+        expectTrue(paused.paused(), "the stopwatch reads back paused");
+        expect(300L, paused.accumulatedSeconds(), "the banked total round-trips");
+        expect("IDLE", paused.pauseReason(), "the pause reason round-trips");
+
+        FocusTimerState.StopwatchRestore restored =
+                FocusTimerState.restoreStopwatchFrom(paused, Instant.now());
+        expect(300L, restored.elapsedSeconds(), "a paused stopwatch restores its bank");
+        expect(FocusTimerState.PauseReason.IDLE, restored.pauseReason(),
+                "and its pause reason");
+
+        expectTrue(db.resumeStopwatchSession(id, System.currentTimeMillis()),
+                "the stopwatch resumes");
+        DatabaseHelper.TimerSessionState resumed = db.loadActiveTimerSession();
+        expectTrue(!resumed.paused(), "resuming clears the paused flag");
+        expect("NONE", resumed.pauseReason(), "and clears the pause reason");
+
+        expectTrue(db.bankStopwatchSegment(id, 420L, System.currentTimeMillis(), "MANUAL"),
+                "the final segment is banked");
+        expectTrue(db.completeTimerSession(id, 3.5), "the stopwatch is completed");
+        expectTrue(db.loadActiveTimerSession() == null,
+                "a completed stopwatch is no longer live");
     }
 }
